@@ -273,23 +273,27 @@ fn read_extension_params(block: &mut Block, br: &mut BitReader<'_>) -> Result<()
         return Ok(());
     }
     if !block.band_extension_enabled {
-        block.bex_mode = br.read(2)? as usize;
-        block.bex_data_length = br.read(5)? as usize;
-        br.skip(block.bex_data_length)?;
-        return Ok(());
+        br.skip(2)?; // Extension mode is unused without band extension.
+        let length = br.read(5)? as usize;
+        return br.skip(length);
     }
     read_bex_header(&mut block.channels[0], band, br)?;
-    block.bex_data_length = br.read(5)? as usize;
-    if block.bex_data_length == 0 {
-        return validate_bex_values(block, band);
-    }
-    let start = br.position();
-    read_bex_values(&mut block.channels[0], band, br)?;
-    if block.block_type == BlockType::Stereo {
-        read_bex_values(&mut block.channels[1], band, br)?;
-    }
-    if br.position() - start > block.bex_data_length {
-        return invalid("extension values exceed declared data length");
+    let length = br.read(5)? as usize;
+    if length != 0 {
+        let channels = &mut block.channels[..block.channel_count];
+        let required: usize = channels
+            .iter()
+            .flat_map(|channel| {
+                &BEX_DATA_LENGTHS[channel.bex_mode][band][..channel.bex_value_count]
+            })
+            .sum();
+        if required > length {
+            return invalid("extension values exceed declared data length");
+        }
+        // The reference consumes only the known fields, even if length is larger.
+        for channel in channels {
+            read_bex_values(channel, band, br)?;
+        }
     }
     validate_bex_values(block, band)
 }
@@ -341,7 +345,6 @@ fn read_scale_factors(
 ) -> Result<(), Error> {
     channel.scale_factors.fill(0);
     let mode = br.read(2)? as usize;
-    channel.scale_factor_coding_mode = mode;
     let count = context.count;
     match (index, mode) {
         (_, 0) => read_sf_delta(channel, count, br)?,
@@ -460,13 +463,15 @@ fn calculate_precisions(
     boundary: usize,
     count: usize,
 ) -> Result<(), Error> {
-    channel.precision_mask.fill(0);
-    for index in 1..count {
-        let difference = channel.scale_factors[index] - channel.scale_factors[index - 1];
-        if difference > 1 {
-            channel.precision_mask[index] += (difference - 1).min(5);
-        } else if difference < -1 {
-            channel.precision_mask[index - 1] += (-difference - 1).min(5);
+    if mode != 0 {
+        channel.precision_mask[..count].fill(0);
+        for index in 1..count {
+            let difference = channel.scale_factors[index] - channel.scale_factors[index - 1];
+            if difference > 1 {
+                channel.precision_mask[index] += (difference - 1).min(5);
+            } else if difference < -1 {
+                channel.precision_mask[index - 1] += (-difference - 1).min(5);
+            }
         }
     }
     for (index, &gradient_value) in gradient[..count].iter().enumerate() {
@@ -679,6 +684,34 @@ mod tests {
         block.channels[0].bex_mode = 2;
         block.channels[0].bex_values[1] = 64;
         assert!(validate_bex_values(&block, 5).is_err());
+    }
+
+    #[test]
+    fn short_declared_extension_is_rejected_before_reading_values() {
+        for (kind, prelude_width, required) in
+            [(BlockType::Mono, 1, 15), (BlockType::Stereo, 2, 30)]
+        {
+            let mut block = Block::new(kind);
+            block.band_extension_enabled = true;
+            block.quantization_unit_count = 16;
+
+            // Mode 0 in group 3 needs 15 bits per channel.
+            let bytes = pack(&[(0, prelude_width), (1, 1), (0, 2), (required - 1, 5)]);
+            let mut br = BitReader::new(&bytes);
+            assert_eq!(
+                read_extension_params(&mut block, &mut br),
+                Err(Error::InvalidData(
+                    "extension values exceed declared data length"
+                ))
+            );
+            assert_eq!(br.position(), prelude_width + 8);
+
+            let bytes = pack(&[(0, prelude_width), (1, 1), (0, 2), (required, 5)]);
+            assert_eq!(
+                read_extension_params(&mut block, &mut BitReader::new(&bytes)),
+                Err(Error::Truncated)
+            );
+        }
     }
 
     #[test]

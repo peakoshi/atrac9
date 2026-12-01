@@ -1,6 +1,5 @@
 //! Allocation-free synthesis ported from Alex Barney's MIT-licensed `LibAtrac9`.
 
-use crate::Atrac9Config;
 use crate::state::{Block, BlockType, Channel, Rng};
 use crate::tables::{
     QUANT_UNIT_TO_COEFF_INDEX, QUANTIZER_FINE_STEP_SIZE, QUANTIZER_STEP_SIZE, SPECTRUM_SCALE,
@@ -16,8 +15,7 @@ struct Trig {
 /// Reusable transform workspace shared by channels decoded sequentially.
 #[derive(Debug)]
 pub(crate) struct Scratch {
-    output: [f64; 256],
-    temp: [f64; 256],
+    coefficients: [f64; 256],
 }
 
 impl Scratch {
@@ -25,8 +23,7 @@ impl Scratch {
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {
-            output: [0.0; 256],
-            temp: [0.0; 256],
+            coefficients: [0.0; 256],
         }
     }
 }
@@ -116,12 +113,7 @@ fn shuffle_index(i: usize, bits: usize) -> u8 {
 }
 
 /// Synthesizes one completely validated and unpacked block.
-pub(crate) fn decode_block(
-    _config: &Atrac9Config,
-    block: &mut Block,
-    tables: &DspTables,
-    scratch: &mut Scratch,
-) {
+pub(crate) fn decode_block(block: &mut Block, tables: &DspTables, scratch: &mut Scratch) {
     dequantize(block, tables.size);
     intensity_stereo(block);
     for channel in &mut block.channels[..block.channel_count] {
@@ -335,48 +327,37 @@ fn rng_next(rng: &mut Rng) -> u16 {
 fn imdct(channel: &mut Channel, tables: &DspTables, scratch: &mut Scratch) {
     dct4(
         &channel.spectra[..tables.size],
-        &mut scratch.output[..tables.size],
         tables,
-        &mut scratch.temp,
+        &mut scratch.coefficients,
     );
     let half = tables.size / 2;
-    let (front, back) = scratch.output[..tables.size].split_at(half);
     let (pcm_front, pcm_back) = channel.pcm[..tables.size].split_at_mut(half);
     let (prev_front, prev_back) = channel.imdct_previous[..tables.size].split_at_mut(half);
-    let (window_front, window_back) = tables.window[..tables.size].split_at(half);
-    for (((pcm, &window), &dct), &previous) in pcm_front
-        .iter_mut()
-        .zip(window_front)
-        .zip(back)
-        .zip(prev_front.iter())
+    let (window_front, window_back) = tables.window.split_at(half);
+    let (shuffle_front, shuffle_back) = tables.shuffle.split_at(half);
+
+    // Each coefficient contributes to a mirrored pair of samples. Gather it
+    // directly from the butterfly workspace while applying the window.
+    let front_samples = pcm_front.iter_mut().zip(prev_front);
+    let back_samples = pcm_back.iter_mut().zip(prev_back).rev();
+    let windows = window_front.iter().zip(window_back.iter().rev());
+    let indices = shuffle_front.iter().rev().zip(shuffle_back);
+    for (
+        (((pcm_front, prev_front), (pcm_back, prev_back)), (&window_front, &window_back)),
+        (&front, &back),
+    ) in front_samples.zip(back_samples).zip(windows).zip(indices)
     {
-        *pcm = window * dct + previous;
-    }
-    for (((pcm, &window), &dct), &previous) in pcm_back
-        .iter_mut()
-        .zip(window_back)
-        .zip(back.iter().rev())
-        .zip(prev_back.iter())
-    {
-        *pcm = window * -dct - previous;
-    }
-    for ((previous, &window), &dct) in prev_front
-        .iter_mut()
-        .zip(window_back.iter().rev())
-        .zip(front.iter().rev())
-    {
-        *previous = window * -dct;
-    }
-    for ((previous, &window), &dct) in prev_back
-        .iter_mut()
-        .zip(window_front.iter().rev())
-        .zip(front)
-    {
-        *previous = window * dct;
+        let dct_front = scratch.coefficients[usize::from(front)];
+        let dct_back = scratch.coefficients[usize::from(back)];
+        *pcm_front = window_front * dct_back + *prev_front;
+        *pcm_back = window_back * -dct_back - *prev_back;
+        *prev_front = window_back * -dct_front;
+        *prev_back = window_front * dct_front;
     }
 }
 
-fn dct4(input: &[f64], output: &mut [f64], tables: &DspTables, temp: &mut [f64; 256]) {
+/// Leaves the DCT-IV result in butterfly order for the IMDCT's window pass.
+fn dct4(input: &[f64], tables: &DspTables, temp: &mut [f64; 256]) {
     // Equal-size pair iterators and the construction-time trig row cover every
     // active coefficient before any butterfly reads the workspace.
     for (((pair, front), back), trig) in temp[..tables.size]
@@ -422,9 +403,6 @@ fn dct4(input: &[f64], output: &mut [f64], tables: &DspTables, temp: &mut [f64; 
         block[1] += block[3];
         block[2] = a * trig.cos + b * trig.sin;
         block[3] = a * trig.sin - b * trig.cos;
-    }
-    for (output, &index) in output.iter_mut().zip(&tables.shuffle) {
-        *output = temp[usize::from(index)];
     }
 }
 
@@ -1034,15 +1012,10 @@ mod tests {
             for (i, sample) in input[..tables.size].iter_mut().enumerate() {
                 *sample = (i as f64 * 0.314).sin() + (i as f64 * 0.101).cos();
             }
-            let mut output = [0.0; 256];
             let mut scratch = Scratch::new();
-            dct4(
-                &input[..tables.size],
-                &mut output[..tables.size],
-                &tables,
-                &mut scratch.temp,
-            );
-            for (k, &actual) in output[..tables.size].iter().enumerate() {
+            dct4(&input[..tables.size], &tables, &mut scratch.coefficients);
+            for (k, &index) in tables.shuffle.iter().enumerate() {
+                let actual = scratch.coefficients[usize::from(index)];
                 let expected = input[..tables.size]
                     .iter()
                     .enumerate()
@@ -1110,6 +1083,46 @@ mod tests {
     }
 
     #[test]
+    fn imdct_matches_separate_shuffle_and_window_bit_for_bit() {
+        let mut scratch = Scratch::new();
+        for bits in MIN_BITS..=8 {
+            let tables = DspTables::new(bits);
+            let size = tables.size;
+            let half = size / 2;
+            let mut channel = Channel::new();
+            for (index, sample) in channel.spectra[..size].iter_mut().enumerate() {
+                *sample = (index as f64 * 0.3).sin();
+            }
+
+            for _ in 0..2 {
+                let previous = channel.imdct_previous;
+                imdct(&mut channel, &tables, &mut scratch);
+                let shuffled: Vec<_> = tables
+                    .shuffle
+                    .iter()
+                    .map(|&index| scratch.coefficients[usize::from(index)])
+                    .collect();
+
+                for (index, &window) in tables.window.iter().enumerate() {
+                    let (pcm, overlap) = if index < half {
+                        (
+                            window * shuffled[half + index] + previous[index],
+                            tables.window[size - 1 - index] * -shuffled[half - 1 - index],
+                        )
+                    } else {
+                        (
+                            window * -shuffled[size + half - 1 - index] - previous[index],
+                            tables.window[size - 1 - index] * shuffled[index - half],
+                        )
+                    };
+                    assert_eq!(channel.pcm[index].to_bits(), pcm.to_bits());
+                    assert_eq!(channel.imdct_previous[index].to_bits(), overlap.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn imdct_overlap_survives_one_silent_frame() {
         let tables = DspTables::new(6);
         let mut scratch = Scratch::new();
@@ -1140,8 +1153,7 @@ mod tests {
         let mut scratch = Scratch::new();
         for bits in [8, 6, 7, 8, 6] {
             let tables = DspTables::new(bits);
-            scratch.output.fill(f64::NAN);
-            scratch.temp.fill(f64::NAN);
+            scratch.coefficients.fill(f64::NAN);
             let mut channel = Channel::new();
             imdct(&mut channel, &tables, &mut scratch);
             assert!(channel.pcm[..tables.size].iter().all(|&value| value == 0.0));
@@ -1151,12 +1163,7 @@ mod tests {
                     .all(|&value| value == 0.0)
             );
             assert!(
-                scratch.output[..tables.size]
-                    .iter()
-                    .all(|&value| value == 0.0)
-            );
-            assert!(
-                scratch.temp[..tables.size]
+                scratch.coefficients[..tables.size]
                     .iter()
                     .all(|&value| value == 0.0)
             );

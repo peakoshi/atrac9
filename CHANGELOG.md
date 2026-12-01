@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Reject undersized band-extension declarations before reading their fields.
+- Apply the IMDCT window directly from the transform workspace, saving 2 KiB of scratch per decoder.
+- Skip precision-mask calculation in gradient mode zero.
+- Report partial final superframes in the complete-stream usage example.
+
 ## 0.1.0
 
 First release.

@@ -4,17 +4,18 @@
 [![docs.rs](https://img.shields.io/docsrs/atrac9)](https://docs.rs/atrac9)
 [![CI](https://github.com/peakoshi/atrac9/actions/workflows/ci.yml/badge.svg)](https://github.com/peakoshi/atrac9/actions/workflows/ci.yml)
 
-A safe, allocation-free ATRAC9 decoder in pure Rust.
+A safe ATRAC9 decoder in pure Rust.
 
 ATRAC9 is the audio codec used in PlayStation Vita and PlayStation 4 games, in
 `.at9` files and inside sound banks. This crate decodes it to PCM, and its output
 matches the reference C decoder, [LibAtrac9], bit for bit.
 
-- Safe Rust only (`#![forbid(unsafe_code)]`), no C, zero dependencies.
-- No allocation or locking while decoding, so it can run on an audio thread.
+- Safe Rust only (`#![forbid(unsafe_code)]`), with zero runtime dependencies.
+- Uses the Rust standard library. Construction allocates decoder state.
+  Decoding, reset and reconfiguration neither allocate nor lock.
 - Every sample rate, channel layout from mono to 7.1, and superframe size.
 - 16-bit or floating-point output, with gapless trimming.
-- Malformed input returns an error, never a panic.
+- Bounds-checks encoded data and reports invalid or truncated fields.
 
 ## Usage
 
@@ -36,13 +37,20 @@ fn decode(config_word: [u8; 4], audio: &[u8]) -> Result<Vec<i16>, atrac9::Error>
 
     let mut buffer = vec![0; config.superframe_pcm_values()];
     let mut pcm = Vec::new();
-    for superframe in audio.chunks_exact(config.superframe_bytes()) {
+    for superframe in audio.chunks(config.superframe_bytes()) {
         let info = decoder.decode_superframe_i16(superframe, &mut buffer)?;
         pcm.extend_from_slice(&buffer[..info.pcm_values_written]);
     }
     Ok(pcm)
 }
+
+assert_eq!(
+    decode([0xfe, 0x74, 0x1b, 0xf0], &[0]),
+    Err(atrac9::Error::Truncated)
+);
 ```
+
+A partial final superframe returns `Error::Truncated`.
 
 Samples are interleaved. `decode_superframe_f32` returns samples in [-1, 1] taken
 straight from the decoder's double-precision output, so nothing is lost to 16-bit
@@ -118,7 +126,7 @@ cargo test
 
 The comparison tests build the C reference in `tests/reference` with your C
 compiler: `cc` by default, or `cl` from a Visual Studio developer prompt on
-Windows. [tests/reference/README.md](tests/reference/README.md) has the details.
+Windows. See the [C reference setup] for details.
 
 ## Performance
 
@@ -143,3 +151,4 @@ with or endorsed by Sony.
 MIT, see [LICENSE](LICENSE).
 
 [LibAtrac9]: https://github.com/Thealexbarney/LibAtrac9
+[C reference setup]: https://github.com/peakoshi/atrac9/blob/main/tests/reference/README.md

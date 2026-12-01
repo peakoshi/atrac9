@@ -22,7 +22,6 @@ pub(crate) struct Channel {
     pub(crate) spectra: [f64; 256],
     pub(crate) imdct_previous: [f64; 256],
     pub(crate) coded_quant_units: usize,
-    pub(crate) scale_factor_coding_mode: usize,
     pub(crate) scale_factors: [i32; 31],
     pub(crate) scale_factors_prev: [i32; 31],
     pub(crate) precisions: [i32; 30],
@@ -46,7 +45,6 @@ impl Channel {
             spectra,
             imdct_previous,
             coded_quant_units,
-            scale_factor_coding_mode,
             scale_factors,
             scale_factors_prev,
             precisions,
@@ -64,7 +62,6 @@ impl Channel {
         spectra.fill(0.0);
         imdct_previous.fill(0.0);
         *coded_quant_units = 0;
-        *scale_factor_coding_mode = 0;
         scale_factors.fill(0);
         scale_factors_prev.fill(0);
         precisions.fill(0);
@@ -85,7 +82,6 @@ impl Channel {
             spectra: [0.0; 256],
             imdct_previous: [0.0; 256],
             coded_quant_units: 0,
-            scale_factor_coding_mode: 0,
             scale_factors: [0; 31],
             scale_factors_prev: [0; 31],
             precisions: [0; 30],
@@ -138,8 +134,6 @@ pub(crate) struct Block {
     pub(crate) joint_stereo_signs: [bool; 30],
     pub(crate) band_extension_enabled: bool,
     pub(crate) has_extension_data: bool,
-    pub(crate) bex_data_length: usize,
-    pub(crate) bex_mode: usize,
 }
 
 impl Block {
@@ -175,8 +169,6 @@ impl Block {
             joint_stereo_signs: [false; 30],
             band_extension_enabled: false,
             has_extension_data: false,
-            bex_data_length: 0,
-            bex_mode: 0,
         }
     }
 
@@ -209,8 +201,6 @@ impl Block {
             joint_stereo_signs,
             band_extension_enabled,
             has_extension_data,
-            bex_data_length,
-            bex_mode,
         } = self;
         *block_type = kind;
         for channel in channels {
@@ -242,7 +232,5 @@ impl Block {
         joint_stereo_signs.fill(false);
         *band_extension_enabled = false;
         *has_extension_data = false;
-        *bex_data_length = 0;
-        *bex_mode = 0;
     }
 }

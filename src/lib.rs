@@ -1,4 +1,4 @@
-//! A safe, allocation-free ATRAC9 decoder.
+//! A safe ATRAC9 decoder with allocation-free decoding.
 //!
 //! ATRAC9 is the audio codec used by PlayStation Vita and PlayStation 4 software. A
 //! stream is described by a four-byte configuration word and stored as a sequence of
@@ -16,15 +16,17 @@
 //!     let mut decoder = Decoder::new(config);
 //!     let mut buffer = vec![0; config.superframe_pcm_values()];
 //!     let mut pcm = Vec::new();
-//!     for superframe in audio.chunks_exact(config.superframe_bytes()) {
+//!     for superframe in audio.chunks(config.superframe_bytes()) {
 //!         let info = decoder.decode_superframe_i16(superframe, &mut buffer)?;
 //!         pcm.extend_from_slice(&buffer[..info.pcm_values_written]);
 //!     }
 //!     Ok(pcm)
 //! }
+//! # assert_eq!(decode([0xfe, 0x74, 0x1b, 0xf0], &[0]), Err(atrac9::Error::Truncated));
 //! ```
 //!
-//! [`Decoder::new`] reserves all state up front. Decoding and [`Decoder::reset`] never
+//! This crate uses the Rust standard library. [`Decoder::new`] reserves all state
+//! up front. Decoding, [`Decoder::reset`] and [`Decoder::reconfigure`] never
 //! allocate or take a lock, so a decoder can live on an audio thread.
 #![forbid(unsafe_code)]
 
@@ -395,7 +397,7 @@ impl Decoder {
             0
         };
         for block in &mut self.blocks[..block_count] {
-            dsp::decode_block(&self.config, block, self.tables, &mut self.scratch);
+            dsp::decode_block(block, self.tables, &mut self.scratch);
         }
         let skip = self.delay.min(self.config.frame_samples);
         let samples_written = self.written_samples(self.config.frame_samples);
@@ -551,25 +553,45 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn config_known_answer_and_extremes() {
+    fn config_known_answer() {
         let config = Atrac9Config::parse([0xfe, 0x74, 0x1b, 0xf0]).unwrap();
         assert_eq!(config.sample_rate(), 48000);
         assert_eq!(config.channel_count(), 2);
         assert_eq!(config.frame_samples(), 256);
         assert_eq!(config.frame_bytes(), 224);
         assert_eq!(config.frames_per_superframe(), 4);
-        assert_eq!(
-            Atrac9Config::parse([0xfe, 0x7c, 0, 0]),
-            Err(Error::InvalidConfig)
-        );
-        assert_eq!(
-            Atrac9Config::parse([0xfe, 0x75, 0, 0]),
-            Err(Error::InvalidConfig)
-        );
-        assert_eq!(
-            Atrac9Config::parse([0xff, 0x74, 0, 0]),
-            Err(Error::InvalidConfig)
-        );
+    }
+
+    #[test]
+    fn config_rejects_invalid_header_bytes() {
+        for magic in 0..=u8::MAX {
+            if magic != 0xfe {
+                assert_eq!(
+                    Atrac9Config::parse([magic, 0x74, 0, 0]),
+                    Err(Error::InvalidConfig)
+                );
+            }
+        }
+        for header in 0..=u8::MAX {
+            let result = Atrac9Config::parse([0xfe, header, 0, 0]);
+            if header & 1 != 0 || (header >> 1) & 7 >= 6 {
+                assert_eq!(result, Err(Error::InvalidConfig), "header {header:#04x}");
+            } else {
+                assert!(result.is_ok(), "header {header:#04x}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_ignores_reserved_low_bits() {
+        let base = Atrac9Config::parse([0xfe, 0x74, 0x1b, 0xf0]).unwrap();
+        for reserved in 0..8 {
+            let bytes = [0xfe, 0x74, 0x1b, 0xf0 | reserved];
+            let config = Atrac9Config::parse(bytes).unwrap();
+            assert_eq!(config.config_data(), bytes);
+            assert_eq!(config.frame_bytes(), base.frame_bytes());
+            assert_eq!(config.frames_per_superframe(), base.frames_per_superframe());
+        }
     }
 
     #[test]
@@ -1027,6 +1049,48 @@ mod tests {
         assert_eq!(config.superframe_pcm_values(), 1024 * 6);
     }
 
+    #[test]
+    fn every_truncated_frame_prefix_requires_reset() {
+        for (rate, layout) in [(0, 0), (7, 4), (12, 5)] {
+            let config = Atrac9Config::parse(fixtures::config(rate, layout, 2, 2048)).unwrap();
+            let frames = fixtures::frames(rate, layout, 2, 30, 17);
+            let mut decoder = Decoder::new(config);
+            let mut output = vec![0; config.frame_pcm_values()];
+            for (index, valid) in frames[..2].iter().enumerate() {
+                for size in 0..valid.len() {
+                    decoder.reset();
+                    if index == 1 {
+                        decoder.decode_frame_i16(&frames[0], &mut output).unwrap();
+                    }
+                    output.fill(123);
+                    assert_eq!(
+                        decoder.decode_frame_i16(&valid[..size], &mut output),
+                        Err(Error::Truncated),
+                        "rate {rate}, layout {layout}, frame {index}, prefix size {size}"
+                    );
+                    assert!(decoder.is_poisoned());
+                    assert_eq!(decoder.frame_index(), index);
+                    assert_eq!(
+                        decoder.decode_frame_i16(valid, &mut output),
+                        Err(Error::NeedsReset)
+                    );
+                    assert!(output.iter().all(|&value| value == 123));
+                }
+            }
+
+            decoder.reset();
+            for valid in &frames[..2] {
+                assert_eq!(
+                    decoder
+                        .decode_frame_i16(valid, &mut output)
+                        .unwrap()
+                        .bytes_consumed,
+                    valid.len()
+                );
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
@@ -1062,13 +1126,29 @@ mod tests {
             let _=decoder.decode_superframe_f32(&input,&mut out);
         }
         #[test]
-        fn mutations_after_valid_history_never_panic(rate in 0u8..16,layout in 0u8..6,input in prop::collection::vec(any::<u8>(),0..2049)) {
-            let config=Atrac9Config::parse(fixtures::config(rate,layout,2,2048)).unwrap();
-            let frames=fixtures::frames(rate,layout,2,20,17);
-            let mut decoder=Decoder::new(config);
-            let mut out=vec![0;config.frame_samples()*config.channel_count()];
-            decoder.decode_frame_i16(&frames[0],&mut out).unwrap();
-            let _=decoder.decode_frame_i16(&input,&mut out);
+        fn mutations_after_valid_history_never_panic(
+            rate in 0u8..16,
+            layout in 0u8..6,
+            mutations in prop::collection::vec((any::<u16>(), 0u8..8), 1..9),
+        ) {
+            let config = Atrac9Config::parse(fixtures::config(rate, layout, 2, 2048)).unwrap();
+            let frames = fixtures::frames(rate, layout, 2, 20, 17);
+            let mut input = frames[1].clone();
+            for (offset, bit) in mutations {
+                let index = usize::from(offset) % input.len();
+                input[index] ^= 1 << bit;
+            }
+            let mut decoder = Decoder::new(config);
+            let mut output = vec![0; config.frame_pcm_values()];
+            decoder.decode_frame_i16(&frames[0], &mut output).unwrap();
+            if let Ok(info) = decoder.decode_frame_i16(&input, &mut output) {
+                prop_assert!(!decoder.is_poisoned());
+                prop_assert!((1..=input.len()).contains(&info.bytes_consumed));
+                prop_assert_eq!(info.pcm_values_written, output.len());
+            } else {
+                prop_assert!(decoder.is_poisoned());
+                prop_assert_eq!(decoder.frame_index(), 1);
+            }
         }
     }
 }

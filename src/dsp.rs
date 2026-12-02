@@ -325,11 +325,14 @@ fn rng_next(rng: &mut Rng) -> u16 {
 }
 
 fn imdct(channel: &mut Channel, tables: &DspTables, scratch: &mut Scratch) {
-    dct4(
-        &channel.spectra[..tables.size],
-        tables,
-        &mut scratch.coefficients,
-    );
+    let spectra = &channel.spectra[..tables.size];
+    if spectra.iter().all(|sample| sample.to_bits() == 0) {
+        // Positive zero stays positive through the butterflies. The window
+        // still applies the existing overlap and preserves signed zeros.
+        scratch.coefficients[..tables.size].fill(0.0);
+    } else {
+        dct4(spectra, tables, &mut scratch.coefficients);
+    }
     let half = tables.size / 2;
     let (pcm_front, pcm_back) = channel.pcm[..tables.size].split_at_mut(half);
     let (prev_front, prev_back) = channel.imdct_previous[..tables.size].split_at_mut(half);
@@ -1096,11 +1099,13 @@ mod tests {
 
             for _ in 0..2 {
                 let previous = channel.imdct_previous;
+                let mut coefficients = [0.0; 256];
+                dct4(&channel.spectra[..size], &tables, &mut coefficients);
                 imdct(&mut channel, &tables, &mut scratch);
                 let shuffled: Vec<_> = tables
                     .shuffle
                     .iter()
-                    .map(|&index| scratch.coefficients[usize::from(index)])
+                    .map(|&index| coefficients[usize::from(index)])
                     .collect();
 
                 for (index, &window) in tables.window.iter().enumerate() {
@@ -1118,6 +1123,7 @@ mod tests {
                     assert_eq!(channel.pcm[index].to_bits(), pcm.to_bits());
                     assert_eq!(channel.imdct_previous[index].to_bits(), overlap.to_bits());
                 }
+                channel.spectra.fill(0.0);
             }
         }
     }

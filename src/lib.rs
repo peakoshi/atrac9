@@ -1092,7 +1092,11 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(512))]
+        #![proptest_config(ProptestConfig {
+            cases: 512,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x4154_5241_4339),
+            ..ProptestConfig::default()
+        })]
         #[test]
         fn mono_pcm_conversion_matches_floor(sample in any::<f64>()) {
             prop_assert_eq!(pcm_i16_mono(sample), pcm_i16(sample));

@@ -158,12 +158,8 @@ impl<'a> BitReader<'a> {
         if bits == 0 {
             return Err(Error::invalid("offset binary width"));
         }
-        let value = self.read_signed_unsigned(bits)?;
+        let value = i32::try_from(self.read(bits)?).map_err(|_| Error::invalid("integer width"))?;
         Ok(value - (1 << (bits - 1)))
-    }
-
-    fn read_signed_unsigned(&mut self, bits: usize) -> Result<i32, Error> {
-        i32::try_from(self.read(bits)?).map_err(|_| Error::invalid("integer width"))
     }
 
     pub(crate) fn align(&mut self) -> Result<(), Error> {

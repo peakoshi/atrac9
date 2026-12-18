@@ -8,7 +8,14 @@ A safe ATRAC9 decoder in pure Rust.
 
 ATRAC9 is the audio codec used in PlayStation Vita and PlayStation 4 games, in
 `.at9` files and inside sound banks. This crate decodes it to PCM, and its output
-matches the reference C decoder, [LibAtrac9], bit for bit.
+matches the reference C decoder, [LibAtrac9], bit for bit across the generated
+differential test streams (`i16` samples, `f32` bit patterns, and byte counts).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pipeline-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/pipeline-light.png">
+  <img alt="Allocation-free ATRAC9 decode pipeline and C LibAtrac9 differential parity suite" src="docs/pipeline-light.png" width="100%">
+</picture>
 
 - Safe Rust only (`#![forbid(unsafe_code)]`), with zero runtime dependencies.
 - Uses the Rust standard library. Construction allocates decoder state.
@@ -124,18 +131,17 @@ runs everything on Linux, macOS and Windows.
 cargo test
 ```
 
-The comparison tests build the C reference in `tests/reference` with your C
-compiler: `cc` by default, or `cl` from a Visual Studio developer prompt on
-Windows. See the [C reference setup] for details.
+Clone this repository to run the C reference differential suite (published
+crates.io archives omit the C reference sources and benchmarks). Runtime
+decoding requires only pure safe Rust and no C compiler. The comparison tests
+build the C reference in `tests/reference` with your C compiler (`cc` by
+default, or `cl` from a Visual Studio developer prompt on Windows). See the
+[C reference setup] for details.
 
 ## Performance
 
-Decoding is cheap. Pinned to one efficiency core of a recent desktop processor,
-the benchmark streams decode at roughly 2,000 times real time for 48 kHz mono,
-800 times for stereo and 300 times for 5.1, within about 20% of the C library on
-the same core and faster than it for mono. `cargo bench` runs the same streams
-through this crate and through the C library, so you can compare the two on your
-own machine.
+`cargo bench` runs the same synthetic streams through this crate and through the
+C library so you can compare both decoders on your own hardware and build flags.
 
 ## Credits
 
